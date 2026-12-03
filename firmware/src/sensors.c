@@ -29,7 +29,7 @@ static const SoftI2C_Bus_t bus_aht10 = { AHT10_SCL_PORT, AHT10_SCL_PIN, AHT10_SD
 static const SoftI2C_Bus_t bus_shared = { BUS2_SCL_PORT, BUS2_SCL_PIN, BUS2_SDA_PORT, BUS2_SDA_PIN };
 
 static void i2c_delay(void) {
-    for (volatile int i = 0; i < 40; i++) {
+    for (volatile int i = 0; i < 60; i++) {
         __NOP();
     }
 }
@@ -70,6 +70,19 @@ static void i2c_stop(const SoftI2C_Bus_t *bus) {
     i2c_delay();
     HAL_GPIO_WritePin(bus->sda_port, bus->sda_pin, GPIO_PIN_SET);
     i2c_delay();
+}
+
+static void i2c_bus_recover(const SoftI2C_Bus_t *bus) {
+    sda_in(bus);
+    HAL_GPIO_WritePin(bus->scl_port, bus->scl_pin, GPIO_PIN_SET);
+    i2c_delay();
+    for (int i = 0; i < 9; i++) {
+        HAL_GPIO_WritePin(bus->scl_port, bus->scl_pin, GPIO_PIN_RESET);
+        i2c_delay();
+        HAL_GPIO_WritePin(bus->scl_port, bus->scl_pin, GPIO_PIN_SET);
+        i2c_delay();
+    }
+    i2c_stop(bus);
 }
 
 static bool i2c_write_byte(const SoftI2C_Bus_t *bus, uint8_t byte) {
@@ -152,7 +165,18 @@ void Sensors_Init(void) {
 
     init_bus_pins(&bus_aht10);
     init_bus_pins(&bus_shared);
-    vTaskDelay(pdMS_TO_TICKS(40));
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    i2c_bus_recover(&bus_aht10);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    /* Soft-reset AHT10 (0xBA) */
+    i2c_start(&bus_aht10);
+    if (i2c_write_byte(&bus_aht10, (AHT10_ADDR << 1) | 0)) {
+        i2c_write_byte(&bus_aht10, 0xBA);
+    }
+    i2c_stop(&bus_aht10);
+    vTaskDelay(pdMS_TO_TICKS(20));
 
     /* Initialize AHT10 (calibration command 0xE1, 0x08, 0x00) */
     i2c_start(&bus_aht10);
@@ -162,6 +186,7 @@ void Sensors_Init(void) {
         i2c_write_byte(&bus_aht10, 0x00);
     }
     i2c_stop(&bus_aht10);
+    vTaskDelay(pdMS_TO_TICKS(20));
 
     /* Initialize AP3216C: SW reset (0x04) then ALS+PS active mode (0x03) */
     i2c_write_reg(&bus_shared, AP3216C_ADDR, 0x00, 0x04);
@@ -182,6 +207,13 @@ void Sensors_ReadAll(SensorData_t *data) {
     /* 1. Trigger and read AHT10 */
     i2c_start(&bus_aht10);
     data->aht10_ok = i2c_write_byte(&bus_aht10, (AHT10_ADDR << 1) | 0);
+    if (!data->aht10_ok) {
+        i2c_stop(&bus_aht10);
+        i2c_bus_recover(&bus_aht10);
+        i2c_start(&bus_aht10);
+        data->aht10_ok = i2c_write_byte(&bus_aht10, (AHT10_ADDR << 1) | 0);
+    }
+
     if (data->aht10_ok) {
         i2c_write_byte(&bus_aht10, 0xAC);
         i2c_write_byte(&bus_aht10, 0x33);
@@ -202,9 +234,13 @@ void Sensors_ReadAll(SensorData_t *data) {
         } else {
             i2c_stop(&bus_aht10);
             data->aht10_ok = false;
+            data->humidity_pct = 0.0f;
+            data->temperature_c = 0.0f;
         }
     } else {
         i2c_stop(&bus_aht10);
+        data->humidity_pct = 0.0f;
+        data->temperature_c = 0.0f;
     }
 
     /* 2. Read AP3216C ALS (0x0C-0x0D) and PS (0x0E-0x0F) */
